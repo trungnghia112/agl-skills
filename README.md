@@ -155,12 +155,15 @@ configuration and somebody has to hand over six files on Slack.
 /agl-env-bundle restore    # new machine: existing files are SKIPPED, never clobbered
 ```
 
-The interesting part is what it refuses to do. `pack` packs the **whole
-inventory** by default, because the way this pattern really fails is a new env
-file missing from a hand-typed list — the pack succeeds, the archive verifies,
-and the next clone is quietly short one secret. An undeclared gap between the
-archive and what is on disk **fails the pack**; leaving a file out has to be
-said out loud (`ENV_BUNDLE_EXCLUDE`). Passwords are **per project**: every
+The interesting part is what it refuses to do. By default, `pack` packs the
+**whole inventory plus every entry the archive already holds**. This pattern
+really fails in two ways: a new env file is missing from a hand-typed list, or
+a secret not named `.env*` (a service-account JSON) is dropped on the next
+repack. Either way the pack succeeds, the archive verifies, and the next clone
+is quietly short one secret. An undeclared gap between the archive and what is
+on disk **fails the pack**, and so does an entry the new archive would lose.
+Leaving a file out or dropping one has to be said out loud
+(`ENV_BUNDLE_EXCLUDE`). Passwords are **per project**: every
 candidate it finds (`auth-info/zip.<repo-folder>.env`, a group's
 `auth-info/zip.env`, …) is tested against the archive and only the one that
 opens it is used, so a sibling project's password is never borrowed and a

@@ -114,19 +114,33 @@ above the repo — writing a secret to disk is the owner's call.
 ## 5. PACK / REPACK
 
 ```bash
-bash "$EB" pack               # no file list = the WHOLE inventory
+bash "$EB" pack               # no file list = the WHOLE inventory + everything the archive already holds
 ```
 
-Packing the full inventory is the default because the failure this pattern
-actually produces is a **new env file missing from a hand-typed list** — the
-pack succeeds, verify says VERIFIED, and the next clone is quietly short a
-secret. `pack` verifies (§6), **deletes the archive if verification fails**, and
-then compares the archive against the inventory. An undeclared gap is a hard
-failure; a deliberate omission must be declared, and is still reported:
+The inventory only sees files named `.env*`. A bare `pack` therefore also keeps
+every entry the current archive already holds; their names are read without the
+password. That covers secrets with other names, such as a service-account JSON
+packed once from an explicit list. Both halves guard against the same silent
+failure: the pack succeeds, verify says VERIFIED, and the next clone is quietly
+short a secret.
+
+- The inventory catches a **new env file missing from a hand-typed list**.
+- The archive catches an **old secret the inventory cannot see**.
+
+`pack` **never drops an archive entry silently**. If an entry is gone from disk,
+or an explicit list leaves it out, `pack` fails before touching the archive.
+`pack` verifies (§6), **deletes the archive if verification fails**, and then
+compares the archive against the inventory. An undeclared gap is a hard failure.
+A deliberate omission or drop must be declared, and is still reported:
 
 ```bash
 ENV_BUNDLE_EXCLUDE=".env.local" bash "$EB" pack
 ```
+
+Nothing under the archive's own folder counts as inventory. Double-clicking the
+zip in Finder extracts a copy right beside it, and that copy must never be
+packed. `inventory` names any file there that git would commit, whatever its
+name: an extracted service-account JSON is plaintext.
 
 A **different** password than the current bundle's is not a repack — it is a
 rotation, and `pack` refuses it unless asked for by name:

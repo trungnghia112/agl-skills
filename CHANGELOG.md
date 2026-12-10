@@ -7,6 +7,31 @@ mechanics.
 Versions follow [semver](https://semver.org): the bump reflects what you can
 observe, not the size of the diff. Each release is the `vX.Y.Z` tag on `main`.
 
+## [1.10.1] - 2026-12-11
+
+### Fixed
+- **`/agl-env-bundle`: a bare `pack` no longer drops secrets that are not named
+  `.env*`.** The inventory only sees `.env*` files. A service-account JSON or an
+  rclone config packed once from an explicit list therefore disappeared from the
+  next no-argument repack, while `verify` said VERIFIED and `drift` said no drift
+  ([#2](https://github.com/trungnghia112/agl-skills/issues/2)).
+  - A bare `pack` now packs the inventory **plus every entry the current archive
+    already holds**. Entry names are read without the password.
+  - Any `pack` that would lose an entry, whether a bare `pack` (the file is gone
+    from disk) or an explicit list (the file is left out), fails before touching
+    the archive, unless `ENV_BUNDLE_EXCLUDE` declares the drop. This includes a
+    rotation.
+- **`drift`** no longer reports an archive entry as "not on disk" when the file
+  is on disk but outside the `.env*` inventory.
+- **`inventory`** ignores everything under the archive's own folder.
+  Double-clicking the zip in Finder extracts a copy right beside it, which the
+  next bare `pack` used to nest into the bundle. `inventory` now also names any
+  file in that folder that git would commit, whatever its name: an extracted
+  service-account JSON was committable in plaintext.
+- **`preflight`** accepts a tracked `.env.<name>.example` template
+  (placeholders only). Before, it failed with "Rotate those secrets at the
+  provider"; only `.env.example` was recognised.
+
 ## [1.10.0] - 2026-11-18
 
 Synced with [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)

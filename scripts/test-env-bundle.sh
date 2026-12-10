@@ -168,7 +168,10 @@ out="$(ENV_BUNDLE_PASS=typo bash "$EB" pack 2>&1)"; rc=$?
 yes_ "an explicit WRONG password is refused too" "[ $rc -ne 0 ] && opens this-project-pw"
 
 t "15. a deliberate rotation is allowed, and said out loud"
+# 14 removed .env.bak, which the archive holds: since #2 that drop must be declared too.
 out="$(ENV_BUNDLE_ROTATE=1 ENV_BUNDLE_PASS=new-pw bash "$EB" pack 2>&1)"; rc=$?
+yes_ "an undeclared drop stops even a rotation" "[ $rc -ne 0 ] && opens this-project-pw && grep -q \"DROP\" <<<\"\$out\""
+out="$(ENV_BUNDLE_EXCLUDE=.env.bak ENV_BUNDLE_ROTATE=1 ENV_BUNDLE_PASS=new-pw bash "$EB" pack 2>&1)"; rc=$?
 yes_ "pack exits 0"                            "[ $rc -eq 0 ]"
 yes_ "opens with the new password only"        'opens new-pw && ! opens this-project-pw'
 yes_ "the report says ROTATION"                'grep -q "ROTATION" <<<"$out"'
@@ -204,6 +207,71 @@ out="$(env -u ENV_BUNDLE_PASS bash "$EB" pack 2>&1)"; rc=$?
 yes_ "pack exits 0"                            "[ $rc -eq 0 ]"
 yes_ "packed with zip.proj.env, not zip.env"   'opens this-project-pw && ! opens other-project-pw'
 yes_ "asks to confirm it is THIS project's"    'grep -q "THIS project" <<<"$out"'
+
+# A bundle may hold secrets that are not named .env* (a service-account JSON, an
+# rclone config). Issue #2: every no-argument path judged by the .env* inventory
+# alone, so a bare pack dropped them and verify + drift still said all was well.
+# Layout for 20-23: deploy/secrets/ is ignored; the first pack is an explicit list.
+mkmixed() {
+  rm -rf "$ROOT/mixed"; mkdir -p "$ROOT/mixed"; cd "$ROOT/mixed"; git init -q .
+  printf '.env*\n!.env.example\ndeploy/secrets/\n' > .gitignore
+  printf 'K=1\n' > .env; printf 'L=1\n' > .env.local
+  mkdir -p deploy/secrets
+  printf '{"private_key":"x"}\n' > deploy/secrets/sa.json
+  printf '[remote]\npass=y\n' > deploy/secrets/rclone.conf
+  git add -A && git -c user.email=t@t -c user.name=t commit -qm init
+  ENV_BUNDLE_PASS=pw bash "$EB" pack .env .env.local deploy/secrets/sa.json deploy/secrets/rclone.conf >/dev/null 2>&1
+}
+has() { ENV_BUNDLE_PASS=pw bash "$EB" list | grep -qx "$1"; }
+
+t "20. a bare pack keeps archive entries that are not named .env*"
+mkmixed
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" pack 2>&1)"; rc=$?
+yes_ "pack exits 0"                            "[ $rc -eq 0 ]"
+yes_ "sa.json is still in the archive"         'has deploy/secrets/sa.json'
+yes_ "rclone.conf is still in the archive"     'has deploy/secrets/rclone.conf'
+rm deploy/secrets/rclone.conf; before="$(shasum secrets/env-bundle.zip)"
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" pack 2>&1)"; rc=$?
+yes_ "an entry gone from disk fails a bare pack" "[ $rc -ne 0 ]"
+yes_ "and names it"                            'grep -q "deploy/secrets/rclone.conf" <<<"$out"'
+yes_ "archive left byte-identical"             '[ "$(shasum secrets/env-bundle.zip)" = "$before" ]'
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" pack .env .env.local 2>&1)"; rc=$?
+yes_ "an explicit list that drops entries fails" "[ $rc -ne 0 ] && grep -q \"deploy/secrets/sa.json\" <<<\"\$out\""
+yes_ "archive still byte-identical"            '[ "$(shasum secrets/env-bundle.zip)" = "$before" ]'
+out="$(ENV_BUNDLE_EXCLUDE='deploy/secrets/rclone.conf' ENV_BUNDLE_PASS=pw bash "$EB" pack 2>&1)"; rc=$?
+yes_ "a DECLARED drop is allowed"              "[ $rc -eq 0 ] && ! has deploy/secrets/rclone.conf && has deploy/secrets/sa.json"
+
+t "21. drift does not call an on-disk entry 'not on disk'"
+mkmixed
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" drift 2>&1)"; rc=$?
+yes_ "drift exits 0"                           "[ $rc -eq 0 ]"
+yes_ "sa.json is not reported missing from disk" '! grep -q "not on disk" <<<"$out"'
+rm deploy/secrets/sa.json
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" drift 2>&1)"
+yes_ "a really deleted entry still is"         'grep -A3 "not on disk" <<<"$out" | grep -q "deploy/secrets/sa.json"'
+
+t "22. an extracted copy beside the archive is not inventory, and its plaintext is flagged"
+mkmixed
+7zz x -ppw -osecrets/env-bundle secrets/env-bundle.zip >/dev/null 2>&1
+yes_ "the extraction holds a non-ignored secret" '[ -f secrets/env-bundle/deploy/secrets/sa.json ] && ! git check-ignore -q secrets/env-bundle/deploy/secrets/sa.json'
+out="$(bash "$EB" inventory 2>/dev/null)"
+yes_ "inventory lists nothing under secrets/"   '! grep -q "^secrets/" <<<"$out"'
+err="$(bash "$EB" inventory 2>&1 >/dev/null)"
+yes_ "stderr names the committable plaintext"  'grep -q "secrets/env-bundle/deploy/secrets/sa.json" <<<"$err"'
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" pack 2>&1)"; rc=$?
+yes_ "a bare pack still exits 0"               "[ $rc -eq 0 ]"
+yes_ "and packs no copy"                       '! ENV_BUNDLE_PASS=pw bash "$EB" list | grep -q "^secrets/"'
+
+t "23. preflight accepts a tracked .env.<name>.example template, not a real env file"
+mkmixed
+printf 'TOKEN=change-me\n' > deploy/.env.deploy.example
+git add -f deploy/.env.deploy.example && git -c user.email=t@t -c user.name=t commit -qm tpl
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" preflight 2>&1)"; rc=$?
+yes_ "preflight exits 0"                       "[ $rc -eq 0 ]"
+printf 'TOKEN=real\n' > deploy/.env.deploy
+git add -f deploy/.env.deploy && git -c user.email=t@t -c user.name=t commit -qm real
+out="$(ENV_BUNDLE_PASS=pw bash "$EB" preflight 2>&1)"; rc=$?
+yes_ "a tracked real env file still fails"     "[ $rc -ne 0 ] && grep -q \"deploy/.env.deploy\$\" <<<\"\$out\""
 
 printf '\n════════════════════════════\n  %d passed, %d failed\n════════════════════════════\n' "$pass" "$failn"
 exit "$failn"

@@ -4,14 +4,16 @@
 #
 #   preflight           hard gates: PRIVATE repo, 7-Zip, env files ignored, archive committable
 #   inventory           the gitignored env files that belong in the bundle
-#   pack [FILE...]      pack (default: the whole inventory) with AES-256, then self-verify
+#   pack [FILE...]      pack (default: the whole inventory + every entry the current archive
+#                       already holds) with AES-256, then self-verify; never drops an entry silently
 #   verify              AES-256 method + right password opens + wrong password rejected
 #   drift               archive contents vs inventory — the gap nothing else notices
 #   list                what is inside the archive
 #   restore [--force]   extract at the repo root; EXISTING files are skipped unless --force
 #   readme              write secrets/README.md from the archive's real contents
 #
-# ENV_BUNDLE_EXCLUDE="path ..." declares env files deliberately left out.
+# ENV_BUNDLE_EXCLUDE="path ..." declares env files deliberately left out, and
+# archive entries deliberately dropped.
 #
 # Passwords are PER PROJECT (or per group of projects that share one auth-info/).
 # Candidates, in order: $ENV_BUNDLE_PASS, PASS_ZIP= in this repo's .env.bak, then
@@ -32,10 +34,20 @@ SHARED_PASS_REL="${ENV_BUNDLE_SHARED_PASS_REL:-auth-info/zip.env}"
 # ONLY way to leave a live env file out of the bundle is to say so here. An
 # undeclared gap stays loud; a declared one is reported and forgiven.
 EXCLUDE="${ENV_BUNDLE_EXCLUDE:-}"
+# The archive's own folder. What sits there is the bundle, its README, or an
+# EXTRACTED COPY of it (double-clicking the zip in Finder makes secrets/env-bundle/
+# right beside it) — never inventory. Counting the copy nests it in the next pack.
+ARCHIVE_DIR="$(dirname "$ARCHIVE")"
+# A tracked env-named TEMPLATE holds placeholders, not secrets: `.env.example`,
+# and per-file templates such as `deploy/.env.deploy.example`.
+TEMPLATE_RE='\.env(\.[^/]*)?\.example$'
 
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'WARN:  %s\n' "$*" >&2; }
 ok()   { printf 'OK:    %s\n' "$*"; }
+# in_list <item> [list...] — exact match. is_excluded <path> — named in ENV_BUNDLE_EXCLUDE.
+in_list() { local x="$1" y; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+is_excluded() { [ -n "$EXCLUDE" ] && printf '%s\n' $EXCLUDE | grep -qxF -- "$1"; }
 
 find_7z() {
   if   command -v 7zz >/dev/null 2>&1; then printf '7zz'
@@ -197,7 +209,7 @@ cmd_preflight() {
   # 4. No raw env file may already be TRACKED. If one is, it is in history, and
   #    the fix is rotating that secret at the provider, not deleting the file.
   local tracked
-  tracked="$(git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$')"
+  tracked="$(git ls-files | grep -E '(^|/)\.env($|\.)' | grep -Ev "$TEMPLATE_RE")"
   if [ -n "$tracked" ]; then
     printf 'ERROR: raw env file(s) already TRACKED by git:\n%s\n' "$tracked" >&2
     printf '       These are in git history. Rotate those secrets at the provider.\n' >&2
@@ -224,39 +236,70 @@ cmd_preflight() {
 # =============================================================================
 # The gitignored env files. Untracked-but-NOT-ignored ones are called out on
 # stderr: they are about to be committed in the clear, which no other check sees.
+# Nothing under the archive's own folder counts (see ARCHIVE_DIR).
+outside_archive_dir() {
+  if [ "$ARCHIVE_DIR" = "." ]; then cat; else awk -v p="$ARCHIVE_DIR/" 'index($0, p) != 1'; fi
+}
 cmd_inventory() {
-  local loose
-  loose="$(git ls-files --others --exclude-standard | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$')"
+  local loose beside
+  loose="$(git ls-files --others --exclude-standard | grep -E '(^|/)\.env($|\.)' | grep -Ev "$TEMPLATE_RE" | outside_archive_dir)"
   [ -n "$loose" ] && warn "env file(s) NOT gitignored — they will be committed in the clear:"$'\n'"$loose"
+  # Anything else beside the archive that git would commit, whatever its name: an
+  # extracted copy's service-account.json is as secret as its .env.
+  if [ "$ARCHIVE_DIR" != "." ]; then
+    beside="$(git ls-files --others --exclude-standard -- "$ARCHIVE_DIR" | grep -vxF -e "$ARCHIVE" -e "$ARCHIVE_DIR/README.md")"
+    [ -n "$beside" ] && warn "file(s) beside $ARCHIVE are NOT gitignored (an extracted copy?) — they will be committed in the clear:"$'\n'"$beside"
+  fi
   git ls-files --others --ignored --exclude-standard \
     | grep -E '(^|/)\.env($|\.)' \
-    | grep -v '\.env\.example$' \
+    | grep -Ev "$TEMPLATE_RE" \
+    | outside_archive_dir \
     | sort
 }
 
 # =============================================================================
 cmd_pack() {
   need_7z
-  local files=()
+  local files=() prev=() dropped=() bare=0 f
+  # The current archive is the record of what the bundle holds. Its entry names
+  # are not encrypted, so they are read without the password.
+  if [ -f "$ARCHIVE" ]; then
+    while IFS= read -r f; do [ -n "$f" ] && prev+=("$f"); done < <(cmd_list)
+  fi
   if [ "$#" -gt 0 ]; then
     files=("$@")
   else
-    # No arguments = the whole inventory. This is the default because the #1 way
-    # this pattern fails is a NEW env file missing from a hand-typed list: the
-    # pack succeeds, verify says VERIFIED, and the next clone is quietly short a
-    # secret. An explicit list is still allowed — it just gets a drift report.
+    # No arguments = the whole inventory PLUS every entry the current archive
+    # already holds. The inventory guards against a NEW env file missing from a
+    # hand-typed list; the archive guards against the opposite: a secret that is
+    # not named .env* (a service-account JSON, an rclone config) was packed from
+    # an explicit list once, and the inventory alone would drop it on the next
+    # bare pack while verify and drift both said all was well.
     # ENV_BUNDLE_EXCLUDE actually EXCLUDES here, not just in the drift report:
     # a knob whose name says "exclude" but only silences a warning packs the file
     # the owner asked to keep off the archive.
+    bare=1
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      if [ -n "$EXCLUDE" ] && printf '%s\n' $EXCLUDE | grep -qxF "$f"; then
+      if is_excluded "$f"; then
         printf '  (excluded: %s)\n' "$f"; continue
       fi
       files+=("$f")
     done < <(cmd_inventory)
+  fi
+
+  # Never drop an archive entry silently: a bare pack keeps every one still on
+  # disk, and an entry the new archive would lose must be declared.
+  for f in ${prev[@]+"${prev[@]}"}; do
+    in_list "$f" ${files[@]+"${files[@]}"} && continue
+    is_excluded "$f" && { printf '  (dropped, declared in ENV_BUNDLE_EXCLUDE: %s)\n' "$f"; continue; }
+    if [ "$bare" -eq 1 ] && [ -f "$f" ]; then files+=("$f"); continue; fi
+    dropped+=("$f")
+  done
+
+  if [ "$bare" -eq 1 ]; then
     [ "${#files[@]}" -gt 0 ] || die "inventory found no gitignored env files to pack (after exclusions)"
-    printf 'Packing the full inventory (%d file(s)):\n' "${#files[@]}"
+    printf 'Packing the full inventory + the current archive (%d file(s)):\n' "${#files[@]}"
     printf '  %s\n' "${files[@]}"
   fi
 
@@ -295,13 +338,21 @@ cmd_pack() {
   fi
   PACKED_PASS="$pass"; PACKED_SRC="$src"
 
-  local f missing=0
+  local missing=0
   for f in "${files[@]}"; do
     unsafe_path "$f" && die "refusing to pack a path that escapes the repo root: $f"
     [ -f "$f" ] || { printf 'ERROR: no such file: %s\n' "$f" >&2; missing=1; continue; }
     git check-ignore -q "$f" || warn "$f is NOT gitignored — it could be committed in the clear"
   done
   [ "$missing" -eq 0 ] || die "aborting: listed file(s) missing"
+
+  if [ "${#dropped[@]}" -gt 0 ]; then
+    printf 'ERROR: the current %s holds %d entr(ies) this pack would DROP:\n' "$ARCHIVE" "${#dropped[@]}" >&2
+    printf '  %s\n' "${dropped[@]}" >&2
+    printf '       Put the file back (bash $EB restore), list it, or declare the drop:\n' >&2
+    printf '       ENV_BUNDLE_EXCLUDE="<path>" — the archive was left untouched.\n' >&2
+    exit 1
+  fi
 
   mkdir -p "$(dirname "$ARCHIVE")"
   rm -f "$ARCHIVE"
@@ -404,9 +455,16 @@ cmd_drift() {
     printf '       Repack with no file list to take the whole inventory, or declare the\n' >&2
     printf '       omission: ENV_BUNDLE_EXCLUDE="<path>" — an undeclared gap is a failure.\n' >&2
   fi
-  [ -n "$extra" ] && {
+  # An archive entry outside the .env* inventory may still be on disk (a
+  # service-account JSON packed from an explicit list): that is not drift, and
+  # calling it "not on disk" teaches the reader to skip this line.
+  local gone="" e
+  while IFS= read -r e; do
+    [ -n "$e" ] && [ ! -e "$e" ] && gone="$gone$e"$'\n'
+  done <<<"$extra"
+  [ -n "$gone" ] && {
     printf 'NOTE:  in the archive but not on disk (renamed, deleted, or machine-local):\n' >&2
-    printf '  %s\n' $extra >&2
+    printf '  %s\n' $gone >&2
   }
   [ -z "$missing" ] && { ok "no drift — archive matches the inventory"; return 0; }
   return 1
